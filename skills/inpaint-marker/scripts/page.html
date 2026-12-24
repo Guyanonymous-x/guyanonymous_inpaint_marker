@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inpaint Marker</title>
+<style>
+  :root { color-scheme: dark; --bg:#15171b; --panel:#1f2229; --line:#3a404c; --text:#e8e9ec; --dim:#9aa0ac; --accent:#4da3ff; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; margin:0; }
+  body { display:flex; flex-direction:column; background:var(--bg); color:var(--text); font:13px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header, .bar, footer { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:6px 10px; background:var(--panel); border-bottom:1px solid var(--line); }
+  footer { border-bottom:0; border-top:1px solid var(--line); }
+  button { background:#2b2f38; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.on, button.primary { background:var(--accent); color:#04121f; border-color:var(--accent); font-weight:600; }
+  label { display:inline-flex; gap:4px; align-items:center; cursor:pointer; }
+  .dim { color:var(--dim); }
+  main { flex:1; min-height:0; display:flex; }
+  #stage { flex:1; min-width:0; min-height:0; overflow:auto; display:flex; }
+  #stage canvas { flex:none; margin:auto; touch-action:none; cursor:crosshair; }
+  aside { width:300px; overflow:auto; padding:10px; border-left:1px solid var(--line); }
+  @media (max-width:760px) {
+    main { flex-direction:column; }
+    aside { width:auto; max-height:36%; border-left:0; border-top:1px solid var(--line); }
+  }
+  textarea { width:100%; background:#101216; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px; resize:vertical; font:inherit; }
+  .spot { border:1px solid var(--line); border-radius:8px; padding:8px; margin-bottom:8px; }
+  .spot.on { border-color:var(--accent); }
+  .spot .head { display:flex; align-items:center; gap:8px; margin-bottom:6px; }
+  .spot .head span:nth-child(2) { flex:1; }
+  .chip { width:22px; height:22px; border-radius:50%; display:grid; place-items:center; color:#000; font-weight:700; }
+  pre { white-space:pre-wrap; word-break:break-word; color:var(--dim); font-size:11px; }
+  #thumbs { display:flex; gap:6px; overflow-x:auto; padding:6px 10px; border-top:1px solid var(--line); flex:none; }
+  #thumbs button { padding:0; position:relative; flex:none; border-width:2px; }
+  #thumbs button.on { border-color:var(--accent); background:none; }
+  #thumbs img { height:52px; display:block; border-radius:4px; }
+  #thumbs b { position:absolute; top:1px; right:1px; background:var(--accent); color:#04121f; border-radius:8px; font-size:11px; padding:0 5px; }
+  #status { color:#ffd166; }
+  .done { margin:auto; padding:30px; text-align:center; font-size:16px; max-width:480px; }
+</style>
+</head>
+<body>
+<header>
+  <strong id="title"></strong>
+  <button id="prev" title="Previous picture (left arrow)">&#9664;</button>
+  <span id="position"></span>
+  <button id="next" title="Next picture (right arrow)">&#9654;</button>
+  <button id="refresh" title="Look for new pictures">Refresh</button>
+  <span id="name" class="dim"></span>
+</header>
+<div class="bar">
+  <button data-tool="brush" class="on">Brush</button>
+  <button data-tool="box">Box</button>
+  <button data-tool="outline">Outline</button>
+  <label>Size <input type="range" id="size" min="4" max="200" value="40"></label>
+  <button id="newspot">New spot</button>
+  <button id="undo" title="Ctrl+Z">Undo</button>
+  <button id="clear">Clear picture</button>
+  <button id="smaller" title="Zoom out">&minus;</button>
+  <button id="fit">Fit</button>
+  <button id="bigger" title="Zoom in">+</button>
+</div>
+<main>
+  <div id="stage"><canvas id="canvas" width="0" height="0"></canvas></div>
+  <aside>
+    <p class="dim">Each box or outline is a new spot. Brush strokes add to the chosen spot; press New spot to start another.</p>
+    <div id="spots"></div>
+    <label for="overall">About the whole picture</label>
+    <textarea id="overall" rows="3" placeholder="Anything that is not one spot"></textarea>
+    <details><summary>Prompt and settings</summary><pre id="meta"></pre></details>
+  </aside>
+</main>
+<div id="thumbs"></div>
+<footer>
+  <span class="dim">When it arrives:</span>
+  <label><input type="radio" name="choice" value="repaint"> Repaint the spots now</label>
+  <label><input type="radio" name="choice" value="plan"> Tell me the plan first</label>
+  <label><input type="radio" name="choice" value="notes"> Only take my notes</label>
+  <button class="primary" id="send">Send back</button>
+  <button id="close">Close without sending</button>
+  <span id="status"></span>
+</footer>
+<script>
+const CONFIG = __CONFIG__;
+const COLOURS = ['#ff4d6d', '#ffd166', '#06d6a0', '#4da3ff', '#c77dff', '#ff9f1c', '#80ed99', '#f15bb5'];
+const byId = (name) => document.getElementById(name);
+const canvas = byId('canvas');
+const context = canvas.getContext('2d');
+const scratch = document.createElement('canvas');
+const picture = new Image();
+const drafts = new Map();
+const unsaved = new Set();
+let images = [];
+let current = 0;
+let tool = 'brush';
+let activeSpot = null;
+let drawing = null;
+let ready = false;
+let zoom = 1;
+let saveTimer = null;
+
+const say = (message) => { byId('status').textContent = message; };
+const draft = () => (images[current] ? drafts.get(images[current].id) : null);
+const hasContent = (item) => Boolean(item && (item.overall.trim() || item.spots.some((spot) => spot.shapes.length || spot.note.trim())));
+
+async function api(path, payload) {
+  const options = payload === undefined ? {} : {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Marker-Key': CONFIG.key },
+    body: JSON.stringify(payload),
+  };
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+async function load() {
+  const keep = images[current] && images[current].id;
+  const state = await api('/api/state');
+  images = state.images;
+  for (const image of images) {
+    if (!drafts.has(image.id)) drafts.set(image.id, image.draft || { spots: [], overall: '' });
+  }
+  const chosen = document.querySelector('input[name=choice]:checked');
+  if (!chosen && state.choice) document.querySelector(`input[value=${state.choice}]`).checked = true;
+  renderThumbs();
+  show(Math.max(0, images.findIndex((image) => image.id === keep)));
+}
+
+function show(index) {
+  ready = false;
+  activeSpot = null;
+  drawing = null;
+  if (!images.length) {
+    canvas.width = canvas.height = 0;
+    byId('position').textContent = '0 of 0';
+    byId('name').textContent = '';
+    byId('meta').textContent = '';
+    byId('overall').value = '';
+    renderSpots();
+    say('No pictures yet. Press Refresh after rendering.');
+    return;
+  }
+  current = (index + images.length) % images.length;
+  const image = images[current];
+  say('');
+  byId('position').textContent = `${current + 1} of ${images.length}`;
+  byId('name').textContent = image.name;
+  byId('name').title = image.folder;
+  byId('meta').textContent = image.parameters || 'This picture carries no settings.';
+  byId('overall').value = draft().overall;
+  picture.onload = () => {
+    canvas.width = picture.naturalWidth;
+    canvas.height = picture.naturalHeight;
+    ready = true;
+    layout();
+    draw();
+  };
+  picture.src = `/image?id=${image.id}`;
+  renderSpots();
+  markThumbs();
+}
+
+function layout() {
+  const stage = byId('stage');
+  if (!stage || !canvas.width) return;
+  const fit = Math.min((stage.clientWidth - 12) / canvas.width, (stage.clientHeight - 12) / canvas.height);
+  canvas.style.width = `${canvas.width * fit * zoom}px`;
+  canvas.style.height = `${canvas.height * fit * zoom}px`;
+}
+
+function paintShapes(target, shapes, colour) {
+  target.fillStyle = colour;
+  target.strokeStyle = colour;
+  target.lineCap = 'round';
+  target.lineJoin = 'round';
+  for (const shape of shapes) {
+    const [first, ...rest] = shape.points;
+    if (shape.kind === 'box') {
+      const last = shape.points[shape.points.length - 1];
+      target.fillRect(Math.min(first[0], last[0]), Math.min(first[1], last[1]),
+        Math.abs(last[0] - first[0]), Math.abs(last[1] - first[1]));
+      continue;
+    }
+    target.beginPath();
+    if (shape.kind === 'brush' && !rest.length) {
+      target.arc(first[0], first[1], shape.size / 2, 0, Math.PI * 2);
+      target.fill();
+      continue;
+    }
+    target.moveTo(first[0], first[1]);
+    for (const point of rest) target.lineTo(point[0], point[1]);
+    if (shape.kind === 'brush') {
+      target.lineWidth = shape.size;
+      target.stroke();
+    } else {
+      target.closePath();
+      target.fill();
+    }
+  }
+}
+
+function topLeft(spot) {
+  let left = Infinity;
+  let top = Infinity;
+  for (const shape of spot.shapes) {
+    const pad = shape.kind === 'brush' ? shape.size / 2 : 0;
+    for (const [across, down] of shape.points) {
+      left = Math.min(left, across - pad);
+      top = Math.min(top, down - pad);
+    }
+  }
+  return [left, top];
+}
+
+function overlay(target, spots, width, height) {
+  scratch.width = width;
+  scratch.height = height;
+  const pen = scratch.getContext('2d');
+  spots.forEach((spot, index) => {
+    if (!spot.shapes.length) return;
+    pen.clearRect(0, 0, width, height);
+    paintShapes(pen, spot.shapes, COLOURS[index % COLOURS.length]);
+    target.globalAlpha = spot === activeSpot ? 0.55 : 0.38;
+    target.drawImage(scratch, 0, 0);
+    target.globalAlpha = 1;
+  });
+  const radius = Math.max(11, Math.round(Math.max(width, height) / 60));
+  spots.forEach((spot, index) => {
+    if (!spot.shapes.length) return;
+    const [left, top] = topLeft(spot);
+    const across = Math.min(width - radius, Math.max(radius, left));
+    const down = Math.min(height - radius, Math.max(radius, top));
+    target.beginPath();
+    target.arc(across, down, radius, 0, Math.PI * 2);
+    target.fillStyle = COLOURS[index % COLOURS.length];
+    target.fill();
+    target.lineWidth = Math.max(2, radius / 6);
+    target.strokeStyle = '#000';
+    target.stroke();
+    target.fillStyle = '#000';
+    target.font = `bold ${Math.round(radius * 1.3)}px sans-serif`;
+    target.textAlign = 'center';
+    target.textBaseline = 'middle';
+    target.fillText(String(index + 1), across, down);
+  });
+}
+
+function draw() {
+  if (!ready) return;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(picture, 0, 0);
+  overlay(context, draft().spots, canvas.width, canvas.height);
+}
+
+function renderSpots() {
+  const holder = byId('spots');
+  holder.replaceChildren();
+  const item = draft();
+  if (!item) return;
+  item.spots.forEach((spot, index) => {
+    const card = document.createElement('div');
+    card.className = spot === activeSpot ? 'spot on' : 'spot';
+    const head = document.createElement('div');
+    head.className = 'head';
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.style.background = COLOURS[index % COLOURS.length];
+    chip.textContent = index + 1;
+    const label = document.createElement('span');
+    label.textContent = spot.shapes.length ? `Spot ${index + 1}` : 'Draw its area on the picture';
+    const remove = document.createElement('button');
+    remove.textContent = 'Delete';
+    remove.addEventListener('click', () => {
+      if (spot.note.trim() && remove.textContent === 'Delete') {
+        remove.textContent = 'Really delete?';
+        return;
+      }
+      item.spots.splice(item.spots.indexOf(spot), 1);
+      if (activeSpot === spot) activeSpot = null;
+      changed();
+      renderSpots();
+      draw();
+    });
+    const note = document.createElement('textarea');
+    note.rows = 2;
+    note.placeholder = 'What should be fixed here?';
+    note.value = spot.note;
+    note.addEventListener('focus', () => {
+      activeSpot = spot;
+      for (const other of holder.children) other.classList.toggle('on', other === card);
+      draw();
+    });
+    note.addEventListener('input', () => {
+      spot.note = note.value;
+      changed();
+    });
+    head.append(chip, label, remove);
+    card.append(head, note);
+    holder.append(card);
+  });
+}
+
+function focusSpot(spot) {
+  const card = byId('spots').children[draft().spots.indexOf(spot)];
+  if (card) card.querySelector('textarea').focus();
+}
+
+function renderThumbs() {
+  const holder = byId('thumbs');
+  holder.replaceChildren();
+  images.forEach((image, index) => {
+    const button = document.createElement('button');
+    button.title = image.name;
+    const small = document.createElement('img');
+    small.src = `/image?id=${image.id}`;
+    small.loading = 'lazy';
+    small.alt = image.name;
+    button.append(small);
+    button.addEventListener('click', () => show(index));
+    holder.append(button);
+  });
+  markThumbs();
+}
+
+function markThumbs() {
+  Array.from(byId('thumbs').children).forEach((button, index) => {
+    button.classList.toggle('on', index === current);
+    const item = drafts.get(images[index].id);
+    let badge = button.querySelector('b');
+    if (!hasContent(item)) {
+      if (badge) badge.remove();
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('b');
+      button.append(badge);
+    }
+    badge.textContent = item.spots.length || '\u270e';
+  });
+}
+
+function changed() {
+  if (!images[current]) return;
+  unsaved.add(images[current].id);
+  markThumbs();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveDrafts, 500);
+}
+
+async function saveDrafts() {
+  clearTimeout(saveTimer);
+  for (const id of Array.from(unsaved)) {
+    unsaved.delete(id);
+    try {
+      await api('/api/draft', { id, draft: drafts.get(id) });
+    } catch (problem) {
+      unsaved.add(id);
+      say(`Could not save: ${problem.message}`);
+      return;
+    }
+  }
+}
+
+function pointFrom(event) {
+  const box = canvas.getBoundingClientRect();
+  const clamp = (value, limit) => Math.max(0, Math.min(limit, Math.round(value)));
+  return [clamp((event.clientX - box.left) * canvas.width / box.width, canvas.width),
+    clamp((event.clientY - box.top) * canvas.height / box.height, canvas.height)];
+}
+
+canvas.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || !ready) return;
+  event.preventDefault();
+  if (document.activeElement) document.activeElement.blur();
+  canvas.setPointerCapture(event.pointerId);
+  const item = draft();
+  let spot = item.spots.includes(activeSpot) ? activeSpot : null;
+  const reuse = spot && (tool === 'brush' || !spot.shapes.length);
+  if (!reuse) {
+    spot = { shapes: [], note: '' };
+    item.spots.push(spot);
+  }
+  const first = !spot.shapes.length;
+  activeSpot = spot;
+  const point = pointFrom(event);
+  const shape = { kind: tool, size: Number(byId('size').value), points: tool === 'box' ? [point, point] : [point], order: Date.now() };
+  spot.shapes.push(shape);
+  drawing = { spot, shape, first };
+  draw();
+});
+
+canvas.addEventListener('pointermove', (event) => {
+  if (!drawing) return;
+  const point = pointFrom(event);
+  const points = drawing.shape.points;
+  if (drawing.shape.kind === 'box') points[1] = point;
+  else {
+    const last = points[points.length - 1];
+    if (last[0] !== point[0] || last[1] !== point[1]) points.push(point);
+  }
+  draw();
+});
+
+// Pixels inside an outline: a single straight line encloses none, so it is not a spot.
+function enclosed(points) {
+  let twice = 0;
+  points.forEach(([across, down], index) => {
+    const [nextAcross, nextDown] = points[(index + 1) % points.length];
+    twice += across * nextDown - nextAcross * down;
+  });
+  return Math.abs(twice) / 2;
+}
+
+function finishShape() {
+  if (!drawing) return;
+  const { spot, shape, first } = drawing;
+  drawing = null;
+  const [start, end] = [shape.points[0], shape.points[shape.points.length - 1]];
+  const empty = (shape.kind === 'box' && (start[0] === end[0] || start[1] === end[1]))
+    || (shape.kind === 'outline' && enclosed(shape.points) < 1);
+  if (empty) {
+    spot.shapes.pop();
+    if (!spot.shapes.length && !spot.note.trim()) {
+      draft().spots.splice(draft().spots.indexOf(spot), 1);
+      activeSpot = null;
+    }
+  }
+  changed();
+  renderSpots();
+  draw();
+  if (first && !empty) focusSpot(spot);
+}
+canvas.addEventListener('pointerup', finishShape);
+canvas.addEventListener('pointercancel', finishShape);
+
+function undo() {
+  const item = draft();
+  if (!item) return;
+  let newest = null;
+  for (const spot of item.spots) {
+    for (const shape of spot.shapes) {
+      if (!newest || shape.order >= newest.shape.order) newest = { spot, shape };
+    }
+  }
+  if (!newest) return;
+  newest.spot.shapes.splice(newest.spot.shapes.indexOf(newest.shape), 1);
+  activeSpot = newest.spot;
+  if (!newest.spot.shapes.length && !newest.spot.note.trim()) {
+    item.spots.splice(item.spots.indexOf(newest.spot), 1);
+    activeSpot = null;
+  }
+  changed();
+  renderSpots();
+  draw();
+}
+
+function blank(width, height) {
+  const sheet = document.createElement('canvas');
+  sheet.width = width;
+  sheet.height = height;
+  const pen = sheet.getContext('2d');
+  pen.fillStyle = '#000';
+  pen.fillRect(0, 0, width, height);
+  return sheet;
+}
+
+// Turn soft edges into pure black and white, and return the box round the white area.
+function hardEdges(sheet) {
+  const pen = sheet.getContext('2d');
+  const data = pen.getImageData(0, 0, sheet.width, sheet.height);
+  const pixels = data.data;
+  let left = sheet.width;
+  let top = sheet.height;
+  let right = -1;
+  let bottom = -1;
+  for (let offset = 0; offset < pixels.length; offset += 4) {
+    const value = pixels[offset] > 127 ? 255 : 0;
+    pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = value;
+    if (!value) continue;
+    const across = (offset / 4) % sheet.width;
+    const down = Math.floor(offset / 4 / sheet.width);
+    left = Math.min(left, across);
+    right = Math.max(right, across);
+    top = Math.min(top, down);
+    bottom = Math.max(bottom, down);
+  }
+  pen.putImageData(data, 0, 0);
+  return right < 0 ? null : [left, top, right - left + 1, bottom - top + 1];
+}
+
+function loadPicture(id) {
+  return new Promise((resolve, reject) => {
+    const full = new Image();
+    full.onload = () => resolve(full);
+    full.onerror = () => reject(new Error('a picture could not be read; press Refresh'));
+    full.src = `/image?id=${id}`;
+  });
+}
+
+async function exportEntry(image, item) {
+  const full = await loadPicture(image.id);
+  const width = full.naturalWidth;
+  const height = full.naturalHeight;
+  const combined = blank(width, height);
+  const sent = item.spots.map((spot) => {
+    if (!spot.shapes.length) return { spot, record: { note: spot.note, box: null, mask: '' } };
+    const single = blank(width, height);
+    paintShapes(single.getContext('2d'), spot.shapes, '#fff');
+    paintShapes(combined.getContext('2d'), spot.shapes, '#fff');
+    const box = hardEdges(single);
+    return { spot, record: { note: spot.note, box, mask: box ? single.toDataURL('image/png') : '' } };
+  // A spot that painted nothing and has no note says nothing, so it is left out.
+  }).filter(({ record }) => record.mask || record.note.trim());
+  const records = sent.map(({ record }) => record);
+  const painted = hardEdges(combined);
+  const marked = blank(width, height);
+  const pen = marked.getContext('2d');
+  pen.drawImage(full, 0, 0);
+  overlay(pen, sent.map(({ spot }) => spot), width, height);
+  return { id: image.id, width, height, overall: item.overall, spots: records,
+    mask: painted ? combined.toDataURL('image/png') : '', marked: marked.toDataURL('image/png') };
+}
+
+function finished(message) {
+  const box = document.createElement('div');
+  box.className = 'done';
+  box.textContent = message;
+  document.body.replaceChildren(box);
+}
+
+async function send() {
+  const choice = document.querySelector('input[name=choice]:checked');
+  if (!choice) {
+    say('First pick what should happen when it arrives.');
+    return;
+  }
+  const marked = images.filter((image) => hasContent(drafts.get(image.id)));
+  if (!marked.length) {
+    say('Nothing is marked yet.');
+    return;
+  }
+  byId('send').disabled = true;
+  say('Sending...');
+  try {
+    await saveDrafts();
+    activeSpot = null;
+    const entries = [];
+    for (const image of marked) entries.push(await exportEntry(image, drafts.get(image.id)));
+    await api('/api/send', { choice: choice.value, images: entries });
+    finished(`Sent ${entries.length} picture(s) to "${CONFIG.session}". It has your marks now. You can close this panel.`);
+  } catch (problem) {
+    byId('send').disabled = false;
+    say(`Not sent: ${problem.message}`);
+  }
+}
+
+for (const button of document.querySelectorAll('[data-tool]')) {
+  button.addEventListener('click', () => {
+    tool = button.dataset.tool;
+    for (const other of document.querySelectorAll('[data-tool]')) other.classList.toggle('on', other === button);
+  });
+}
+byId('title').textContent = `Marking for: ${CONFIG.session}`;
+byId('prev').addEventListener('click', () => show(current - 1));
+byId('next').addEventListener('click', () => show(current + 1));
+byId('refresh').addEventListener('click', async () => { await saveDrafts(); await load(); });
+byId('undo').addEventListener('click', undo);
+byId('newspot').addEventListener('click', () => {
+  const item = draft();
+  if (!item) return;
+  let spot = item.spots.find((other) => !other.shapes.length && !other.note.trim());
+  if (!spot) {
+    spot = { shapes: [], note: '' };
+    item.spots.push(spot);
+  }
+  activeSpot = spot;
+  changed();
+  renderSpots();
+});
+byId('clear').addEventListener('click', (event) => {
+  const item = draft();
+  if (!item || !hasContent(item)) return;
+  const button = event.currentTarget;
+  if (button.textContent === 'Clear picture') {
+    button.textContent = 'Really clear?';
+    setTimeout(() => { button.textContent = 'Clear picture'; }, 3000);
+    return;
+  }
+  button.textContent = 'Clear picture';
+  item.spots = [];
+  item.overall = '';
+  byId('overall').value = '';
+  activeSpot = null;
+  changed();
+  renderSpots();
+  draw();
+});
+byId('overall').addEventListener('input', (event) => {
+  if (!draft()) return;
+  draft().overall = event.target.value;
+  changed();
+});
+byId('smaller').addEventListener('click', () => { zoom = Math.max(0.5, zoom / 1.25); layout(); });
+byId('bigger').addEventListener('click', () => { zoom = Math.min(8, zoom * 1.25); layout(); });
+byId('fit').addEventListener('click', () => { zoom = 1; layout(); });
+byId('send').addEventListener('click', send);
+byId('close').addEventListener('click', async () => {
+  await saveDrafts();
+  await api('/api/close', {});
+  finished('Closed without sending. Your marks are kept for next time.');
+});
+window.addEventListener('resize', layout);
+new ResizeObserver(layout).observe(byId('stage'));
+document.addEventListener('keydown', (event) => {
+  if (['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName)) return;
+  if (event.key === 'ArrowLeft') show(current - 1);
+  if (event.key === 'ArrowRight') show(current + 1);
+  if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey)) undo();
+});
+load().catch((problem) => say(`Could not load: ${problem.message}`));
+</script>
+</body>
+</html>

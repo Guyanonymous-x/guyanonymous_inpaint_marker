@@ -1,0 +1,12 @@
+{
+  "name": "guyanonymous",
+  "owner": { "name": "Guyanonymous-x" },
+  "description": "Guyanonymous' tools for AI image work",
+  "plugins": [
+    {
+      "name": "inpaint-marker",
+      "source": "./",
+      "description": "Mark what needs fixing on generated pictures and send it back to your AI session."
+    }
+  ]
+}

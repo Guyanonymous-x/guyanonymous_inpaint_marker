@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.part
+# Sent marks and picture copies are private and never belong in the repository.
+InpaintMarker/
+returns/

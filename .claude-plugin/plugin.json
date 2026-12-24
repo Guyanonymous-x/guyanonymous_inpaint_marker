@@ -1,0 +1,8 @@
+{
+  "name": "inpaint-marker",
+  "version": "1.2.0",
+  "description": "Mark what needs fixing on generated pictures and send it back to your AI session.",
+  "author": { "name": "Guyanonymous-x" },
+  "homepage": "https://github.com/Guyanonymous-x/guyanonymous_inpaint_marker",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}
